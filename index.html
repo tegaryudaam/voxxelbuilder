@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Voxel Builder AI - Cloud Version</title>
+    
+    <!-- Load MediaPipe dari JSDelivr (Versi yang lebih stabil untuk Hosting) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; touch-action: none; }
+        #container { position: relative; width: 100vw; height: 100vh; }
+        #input_video { 
+            position: absolute; width: 100%; height: 100%; 
+            object-fit: cover; transform: scaleX(-1); z-index: 1;
+        }
+        #output_canvas { 
+            position: absolute; width: 100%; height: 100%; 
+            z-index: 2; transform: scaleX(-1); pointer-events: none;
+        }
+        #canvas-3d { 
+            position: absolute; width: 100%; height: 100%; 
+            z-index: 3; pointer-events: none; 
+        }
+        .mini-ui {
+            position: absolute; bottom: 20px; left: 20px; z-index: 10;
+            background: rgba(0,0,0,0.6); color: white; padding: 10px;
+            border-radius: 12px; backdrop-filter: blur(5px);
+            border: 1px solid rgba(255,255,255,0.1);
+            font-size: 10px; max-width: 150px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="container">
+        <video id="input_video" playsinline autoplay muted></video>
+        <canvas id="output_canvas"></canvas>
+        <canvas id="canvas-3d"></canvas>
+
+        <div class="mini-ui">
+            <p id="status-text" class="text-yellow-400 font-bold">MEMUAT AI...</p>
+            <div class="mt-1 opacity-70 text-[8px] uppercase">
+                <p>Kiri: Lukis (Cubit)</p>
+                <p>Kanan: Zoom & Putar</p>
+            </div>
+            <button onclick="location.reload()" class="mt-2 w-full bg-blue-600/30 py-1 rounded border border-blue-400 text-[8px]">REFRESH JIKA ERROR</button>
+        </div>
+    </div>
+
+    <script>
+        const video = document.getElementById('input_video');
+        const canvas = document.getElementById('output_canvas');
+        const ctx = canvas.getContext('2d');
+        const statusText = document.getElementById('status-text');
+
+        // --- Inisialisasi Three.js ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('canvas-3d'), alpha: true, antialias: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+        const light = new THREE.DirectionalLight(0xffffff, 0.5);
+        light.position.set(5, 15, 5);
+        scene.add(light);
+
+        const grid = new THREE.GridHelper(40, 40, 0x00ff00, 0x222222);
+        grid.position.y = -0.5;
+        scene.add(grid);
+
+        const ghost = new THREE.Mesh(
+            new THREE.BoxGeometry(1.02, 1.02, 1.02),
+            new THREE.MeshBasicMaterial({ color: 0x00ff00, transparent: true, opacity: 0.3, wireframe: true })
+        );
+        scene.add(ghost);
+
+        const voxels = [];
+        let camState = { rotX: 0, rotY: 0, distance: 20 };
+        camera.position.set(0, 10, 20);
+
+        function handleVoxel(x, y, z, add) {
+            const idx = voxels.findIndex(v => v.position.x === x && v.position.y === y && v.position.z === z);
+            if (add && idx === -1) {
+                const mesh = new THREE.Mesh(
+                    new THREE.BoxGeometry(1, 1, 1),
+                    new THREE.MeshStandardMaterial({ 
+                        color: new THREE.Color().setHSL((y * 0.1 + Date.now()/10000) % 1, 0.7, 0.5),
+                        metalness: 0.2, roughness: 0.5
+                    })
+                );
+                mesh.position.set(x, y, z);
+                scene.add(mesh);
+                voxels.push(mesh);
+            } else if (!add && idx !== -1) {
+                scene.remove(voxels[idx]);
+                voxels.splice(idx, 1);
+            }
+        }
+
+        // --- Konfigurasi MediaPipe Hands ---
+        const hands = new Hands({
+            locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+            }
+        });
+
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        let lastBuild = 0;
+        const DRAW_INTERVAL = 60;
+
+        hands.onResults((results) => {
+            statusText.innerText = "SISTEM AKTIF";
+            statusText.classList.replace("text-yellow-400", "text-green-400");
+            
+            ctx.save();
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            if (results.multiHandLandmarks) {
+                results.multiHandLandmarks.forEach((landmarks, index) => {
+                    const label = results.multiHandedness[index].label;
+                    
+                    // Gambar Jaring Tangan
+                    drawConnectors(ctx, landmarks, HAND_CONNECTIONS, {color: label === "Right" ? "#FBBF24" : "#10B981", lineWidth: 3});
+                    drawLandmarks(ctx, landmarks, {color: "#FFFFFF", radius: 1});
+
+                    if (label === "Left") {
+                        const tip = landmarks[8];
+                        const thumb = landmarks[4];
+                        const wx = (1 - tip.x) * 30 - 15;
+                        const wy = (1 - tip.y) * 20 - 5;
+                        const wz = tip.z * -25;
+                        const sx = Math.round(wx);
+                        const sy = Math.max(0, Math.round(wy));
+                        const sz = Math.round(wz);
+                        ghost.position.set(sx, sy, sz);
+
+                        const dist = Math.hypot(tip.x - thumb.x, tip.y - thumb.y);
+                        const isFlat = landmarks[12].y < landmarks[9].y;
+                        const now = Date.now();
+
+                        if (now - lastBuild > DRAW_INTERVAL) {
+                            if (dist < 0.05) { handleVoxel(sx, sy, sz, true); lastBuild = now; }
+                            else if (isFlat && dist > 0.18) { handleVoxel(sx, sy, sz, false); lastBuild = now; }
+                        }
+                    } else {
+                        const palm = landmarks[9];
+                        const thumbTip = landmarks[4];
+                        const pinkyTip = landmarks[20];
+                        
+                        camState.rotY += ((palm.x - 0.5) * -4.5 - camState.rotY) * 0.15;
+                        camState.rotX += ((palm.y - 0.5) * 2.5 - camState.rotX) * 0.15;
+                        
+                        const zoomDist = Math.hypot(thumbTip.x - pinkyTip.x, thumbTip.y - pinkyTip.y);
+                        const targetDistance = THREE.MathUtils.mapLinear(zoomDist, 0.05, 0.35, 45, 8);
+                        camState.distance += (targetDistance - camState.distance) * 0.1;
+                    }
+                });
+            }
+            ctx.restore();
+        });
+
+        // --- Kamera & Loop ---
+        async function start() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: "user", width: 1280, height: 720 } 
+                });
+                video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    const cameraFeed = new Camera(video, {
+                        onFrame: async () => {
+                            await hands.send({ image: video });
+                        }
+                    });
+                    cameraFeed.start();
+                    animate();
+                };
+            } catch (err) {
+                statusText.innerText = "ERROR KAMERA";
+                console.error(err);
+            }
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const r = THREE.MathUtils.clamp(camState.distance, 8, 50);
+            camera.position.x = r * Math.sin(camState.rotY);
+            camera.position.z = r * Math.cos(camState.rotY);
+            camera.position.y = 10 + (camState.rotX * 10);
+            camera.lookAt(0, 3, 0);
+            renderer.render(scene, camera);
+        }
+
+        window.onload = start;
+
+        // Fix untuk iPhone/Safari
+        document.addEventListener('touchstart', () => {
+            if (video.paused) video.play();
+        }, { once: false });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
